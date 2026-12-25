@@ -1,0 +1,62 @@
+{
+  "title": "MiniDynamo Cluster",
+  "uid": "minidynamo-v1",
+  "schemaVersion": 39,
+  "version": 1,
+  "refresh": "5s",
+  "panels": [
+    {
+      "id": 1,
+      "title": "Cluster Leadership & FSM Health",
+      "type": "stat",
+      "gridPos": {"x": 0, "y": 0, "w": 12, "h": 5},
+      "targets": [
+        {"expr": "minidynamo_is_leader", "legendFormat": "leader {{node}}"},
+        {"expr": "minidynamo_fsm_healthy", "legendFormat": "fsm_healthy {{node}}"}
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Raft Applied vs Last Index",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 0, "w": 12, "h": 5},
+      "targets": [
+        {"expr": "minidynamo_raft_applied_index", "legendFormat": "applied {{node}}"},
+        {"expr": "minidynamo_raft_last_index", "legendFormat": "last {{node}}"}
+      ]
+    },
+    {
+      "id": 3,
+      "title": "LSM Storage Footprint (Bytes)",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 5, "w": 12, "h": 7},
+      "targets": [
+        {"expr": "minidynamo_storage_wal_bytes", "legendFormat": "WAL {{node}}"},
+        {"expr": "minidynamo_storage_memtable_bytes", "legendFormat": "MemTable {{node}}"}
+      ]
+    },
+    {
+      "id": 4,
+      "title": "SSTables, Flushes & Compactions",
+      "type": "timeseries",
+      "gridPos": {"x": 12, "y": 5, "w": 12, "h": 7},
+      "targets": [
+        {"expr": "minidynamo_storage_sstable_count", "legendFormat": "SSTables {{node}}"},
+        {"expr": "minidynamo_storage_flush_total", "legendFormat": "Flushes {{node}}"},
+        {"expr": "minidynamo_storage_compaction_total", "legendFormat": "Compactions {{node}}"}
+      ]
+    },
+    {
+      "id": 5,
+      "title": "HTTP Operations & Errors",
+      "type": "timeseries",
+      "gridPos": {"x": 0, "y": 12, "w": 24, "h": 7},
+      "targets": [
+        {"expr": "rate(minidynamo_http_puts_total[1m])", "legendFormat": "PUT/s {{node}}"},
+        {"expr": "rate(minidynamo_http_gets_total[1m])", "legendFormat": "GET/s {{node}}"},
+        {"expr": "rate(minidynamo_http_deletes_total[1m])", "legendFormat": "DELETE/s {{node}}"},
+        {"expr": "rate(minidynamo_http_errors_total[1m])", "legendFormat": "ERR/s {{node}}"}
+      ]
+    }
+  ]
+}

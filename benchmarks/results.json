@@ -1,0 +1,197 @@
+{
+  "timestamp": "2026-12-25T15:52:47Z",
+  "goos": "linux",
+  "goarch": "amd64",
+  "num_cpu": 12,
+  "go_version": "go1.22.2",
+  "seed": 42,
+  "results": [
+    {
+      "config": "in_memory_map",
+      "workload": "seq_writes",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 0.365,
+      "ops_per_sec": 1369817.9785870053,
+      "p50_us": 0,
+      "p95_us": 2,
+      "p99_us": 6
+    },
+    {
+      "config": "wal_async",
+      "workload": "seq_writes",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 0.892,
+      "ops_per_sec": 560320.1445177717,
+      "p50_us": 1,
+      "p95_us": 4,
+      "p99_us": 8
+    },
+    {
+      "config": "wal_sync",
+      "workload": "seq_writes",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 951.173,
+      "ops_per_sec": 525.6662237210321,
+      "p50_us": 1759,
+      "p95_us": 2204,
+      "p99_us": 3093
+    },
+    {
+      "config": "lsm_sync",
+      "workload": "seq_writes",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 922.274,
+      "ops_per_sec": 542.1380202555949,
+      "p50_us": 1716,
+      "p95_us": 3020,
+      "p99_us": 3416
+    },
+    {
+      "config": "in_memory_map",
+      "workload": "random_50_50",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 0.995,
+      "ops_per_sec": 502337.3758096423,
+      "p50_us": 1,
+      "p95_us": 2,
+      "p99_us": 12
+    },
+    {
+      "config": "wal_async",
+      "workload": "random_50_50",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 1.818,
+      "ops_per_sec": 274900.0326031439,
+      "p50_us": 3,
+      "p95_us": 9,
+      "p99_us": 19
+    },
+    {
+      "config": "wal_sync",
+      "workload": "random_50_50",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 429.879,
+      "ops_per_sec": 1163.1179179087565,
+      "p50_us": 14,
+      "p95_us": 1886,
+      "p99_us": 2094
+    },
+    {
+      "config": "lsm_sync",
+      "workload": "random_50_50",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 453.368,
+      "ops_per_sec": 1102.8560619321615,
+      "p50_us": 54,
+      "p95_us": 1917,
+      "p99_us": 3249
+    },
+    {
+      "config": "in_memory_map",
+      "workload": "read_95",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 0.661,
+      "ops_per_sec": 755830.4762941329,
+      "p50_us": 1,
+      "p95_us": 1,
+      "p99_us": 2
+    },
+    {
+      "config": "wal_async",
+      "workload": "read_95",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 6.255,
+      "ops_per_sec": 79927.94974897828,
+      "p50_us": 8,
+      "p95_us": 21,
+      "p99_us": 129
+    },
+    {
+      "config": "wal_sync",
+      "workload": "read_95",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 46.038,
+      "ops_per_sec": 10860.524067203707,
+      "p50_us": 7,
+      "p95_us": 236,
+      "p99_us": 1632
+    },
+    {
+      "config": "lsm_sync",
+      "workload": "read_95",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 50.222,
+      "ops_per_sec": 9955.789722809508,
+      "p50_us": 8,
+      "p95_us": 235,
+      "p99_us": 1825
+    },
+    {
+      "config": "in_memory_map",
+      "workload": "all_reads",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 0.561,
+      "ops_per_sec": 890717.8294987931,
+      "p50_us": 0,
+      "p95_us": 1,
+      "p99_us": 1
+    },
+    {
+      "config": "wal_async",
+      "workload": "all_reads",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 4.816,
+      "ops_per_sec": 103811.04894213426,
+      "p50_us": 7,
+      "p95_us": 12,
+      "p99_us": 68
+    },
+    {
+      "config": "wal_sync",
+      "workload": "all_reads",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 6.91,
+      "ops_per_sec": 72356.65928725217,
+      "p50_us": 9,
+      "p95_us": 23,
+      "p99_us": 114
+    },
+    {
+      "config": "lsm_sync",
+      "workload": "all_reads",
+      "ops": 500,
+      "value_size_bytes": 128,
+      "wall_ms": 5.149,
+      "ops_per_sec": 97103.44313272797,
+      "p50_us": 7,
+      "p95_us": 13,
+      "p99_us": 30
+    },
+    {
+      "config": "raft_3node_sync",
+      "workload": "random_50_50",
+      "ops": 200,
+      "value_size_bytes": 128,
+      "wall_ms": 1338.313,
+      "ops_per_sec": 149.44176052771138,
+      "p50_us": 5653,
+      "p95_us": 9880,
+      "p99_us": 14256
+    }
+  ]
+}

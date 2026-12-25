@@ -31,7 +31,7 @@ Custom LSM-Tree Storage Engine (from scratch)
 ## Development Phases
 
 - [x] **Phase 0 — Design & CI:** HLD, LLD, consistency, failure model, ADRs, repo & CI scaffold
-- [ ] **Phase 1 — Storage Core:** Concurrent KV engine, binary WAL, CRC32C, replay & reference-map tests
+- [x] **Phase 1 — Storage Core:** Concurrent KV engine, binary WAL, CRC32C, replay & reference-map tests
 - [ ] **Phase 2 — LSM Storage:** SSTables, sparse indexes, Bloom filters, manifest, flushing & compaction
 - [ ] **Phase 3 — Replication:** Three-node Raft group, FSM, snapshots, leader redirection, HTTP API
 - [ ] **Phase 4 — Reliability & Benchmarks:** Crash/partition tests, race detector, fuzzing, real benchmarks

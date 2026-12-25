@@ -1,0 +1,57 @@
+services:
+  node-1:
+    build: ..
+    command:
+      - "-id=node-1"
+      - "-raft-addr=0.0.0.0:7001"
+      - "-http-addr=0.0.0.0:8081"
+      - "-advertise-http=http://localhost:8081"
+      - "-data-dir=/data"
+      - "-bootstrap=true"
+      - "-peers=node-1=node-1:7001=http://localhost:8081,node-2=node-2:7002=http://localhost:8082,node-3=node-3:7003=http://localhost:8083"
+    ports:
+      - "8081:8081"
+    volumes:
+      - node1-data:/data
+
+  node-2:
+    build: ..
+    command:
+      - "-id=node-2"
+      - "-raft-addr=0.0.0.0:7002"
+      - "-http-addr=0.0.0.0:8082"
+      - "-advertise-http=http://localhost:8082"
+      - "-data-dir=/data"
+      - "-peers=node-1=node-1:7001=http://localhost:8081,node-2=node-2:7002=http://localhost:8082,node-3=node-3:7003=http://localhost:8083"
+    ports:
+      - "8082:8082"
+    volumes:
+      - node2-data:/data
+    depends_on: [node-1]
+
+  node-3:
+    build: ..
+    command:
+      - "-id=node-3"
+      - "-raft-addr=0.0.0.0:7003"
+      - "-http-addr=0.0.0.0:8083"
+      - "-advertise-http=http://localhost:8083"
+      - "-data-dir=/data"
+      - "-peers=node-1=node-1:7001=http://localhost:8081,node-2=node-2:7002=http://localhost:8082,node-3=node-3:7003=http://localhost:8083"
+    ports:
+      - "8083:8083"
+    volumes:
+      - node3-data:/data
+    depends_on: [node-1]
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+
+volumes:
+  node1-data:
+  node2-data:
+  node3-data:

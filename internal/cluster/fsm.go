@@ -54,12 +54,17 @@ type snapshotPayload struct {
 }
 
 // FSM bridges HashiCorp Raft committed log entries into MiniDynamo's custom LSM-tree Engine.
-// Tracks AppliedIndex persistently so replayed log entries are idempotent.
+// Tracks AppliedIndex durably (fsync temp -> rename -> dir fsync) so replayed log entries
+// are idempotent. If applying a committed mutation or persisting applied_index fails,
+// the FSM marks itself permanently unhealthy so this replica stops serving as healthy
+// and cannot silently advance past a missing mutation.
 type FSM struct {
 	mu           sync.Mutex
 	engine       *storage.Engine
+	metaDir      string
 	metaPath     string
 	appliedIndex uint64
+	unhealthyErr error
 }
 
 // NewFSM constructs an FSM backed by engine and loads any persisted applied_index watermark.
@@ -74,26 +79,67 @@ func NewFSM(engine *storage.Engine, metaDir string) (*FSM, error) {
 	}
 	return &FSM{
 		engine:       engine,
+		metaDir:      metaDir,
 		metaPath:     metaPath,
 		appliedIndex: idx,
 	}, nil
 }
 
-// AppliedIndex returns the highest Raft log index applied to the storage engine.
+// AppliedIndex returns the highest Raft log index durably applied to the storage engine.
 func (f *FSM) AppliedIndex() uint64 {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.appliedIndex
 }
 
+// Healthy returns (true, nil) unless a committed mutation or metadata fsync failed.
+func (f *FSM) Healthy() (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.unhealthyErr != nil {
+		return false, f.unhealthyErr
+	}
+	return true, nil
+}
+
+func (f *FSM) markUnhealthyLocked(err error) {
+	if f.unhealthyErr == nil {
+		f.unhealthyErr = err
+	}
+}
+
 func (f *FSM) persistAppliedIndexLocked(idx uint64) error {
 	var buf [8]byte
 	binary.LittleEndian.PutUint64(buf[:], idx)
 	tmp := f.metaPath + ".tmp"
-	if err := os.WriteFile(tmp, buf[:], 0o644); err != nil {
+	file, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, f.metaPath)
+	if _, err := file.Write(buf[:]); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := file.Sync(); err != nil {
+		_ = file.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := file.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := os.Rename(tmp, f.metaPath); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	d, err := os.Open(f.metaDir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }
 
 // Apply executes a committed Raft log entry against the custom LSM-tree storage engine.
@@ -105,6 +151,10 @@ func (f *FSM) Apply(log *raft.Log) any {
 
 	f.mu.Lock()
 	defer f.mu.Unlock()
+
+	if f.unhealthyErr != nil {
+		return ApplyResult{Err: fmt.Errorf("replica unhealthy after prior FSM failure: %w", f.unhealthyErr)}
+	}
 
 	if cmd.Type == CmdGet {
 		val, seq, err := f.engine.Get([]byte(cmd.Key))
@@ -146,10 +196,14 @@ func (f *FSM) Apply(log *raft.Log) any {
 		return ApplyResult{Err: fmt.Errorf("unknown command type: %q", cmd.Type)}
 	}
 	if err != nil {
-		return ApplyResult{Err: err}
+		f.markUnhealthyLocked(fmt.Errorf("storage apply failed at raft index %d: %w", log.Index, err))
+		return ApplyResult{Err: f.unhealthyErr}
+	}
+	if err := f.persistAppliedIndexLocked(log.Index); err != nil {
+		f.markUnhealthyLocked(fmt.Errorf("persist applied_index %d failed: %w", log.Index, err))
+		return ApplyResult{Err: f.unhealthyErr}
 	}
 	f.appliedIndex = log.Index
-	_ = f.persistAppliedIndexLocked(log.Index)
 	return ApplyResult{Seq: seq, Found: true}
 }
 
@@ -171,6 +225,9 @@ func (s *fsmSnapshot) Release() {}
 func (f *FSM) Snapshot() (raft.FSMSnapshot, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.unhealthyErr != nil {
+		return nil, f.unhealthyErr
+	}
 	recs, err := f.engine.Snapshot()
 	if err != nil {
 		return nil, err
@@ -199,8 +256,14 @@ func (f *FSM) Restore(rc io.ReadCloser) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if err := f.engine.Restore(payload.Records); err != nil {
-		return err
+		f.markUnhealthyLocked(fmt.Errorf("snapshot restore failed: %w", err))
+		return f.unhealthyErr
+	}
+	if err := f.persistAppliedIndexLocked(payload.AppliedIndex); err != nil {
+		f.markUnhealthyLocked(fmt.Errorf("persist restored applied_index %d failed: %w", payload.AppliedIndex, err))
+		return f.unhealthyErr
 	}
 	f.appliedIndex = payload.AppliedIndex
-	return f.persistAppliedIndexLocked(payload.AppliedIndex)
+	f.unhealthyErr = nil
+	return nil
 }

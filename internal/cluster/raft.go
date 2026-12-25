@@ -54,6 +54,8 @@ type Status struct {
 	LeaderID       string        `json:"leader_id"`
 	AppliedIndex   uint64        `json:"applied_index"`
 	LastIndex      uint64        `json:"last_index"`
+	FSMHealthy     bool          `json:"fsm_healthy"`
+	FSMError       string        `json:"fsm_error,omitempty"`
 	Peers          []Peer        `json:"peers"`
 	Storage        storage.Stats `json:"storage"`
 }
@@ -309,9 +311,14 @@ func (n *Node) SnapshotNow() error {
 	return n.raft.Snapshot().Error()
 }
 
-// Status returns node role, leader metadata, Raft indices, and LSM storage stats.
+// Status returns node role, leader metadata, Raft indices, FSM health, and LSM storage stats.
 func (n *Node) Status() Status {
 	addr, id := n.raft.LeaderWithID()
+	healthy, herr := n.fsm.Healthy()
+	herrStr := ""
+	if herr != nil {
+		herrStr = herr.Error()
+	}
 	return Status{
 		NodeID:         n.cfg.NodeID,
 		State:          n.raft.State().String(),
@@ -320,6 +327,8 @@ func (n *Node) Status() Status {
 		LeaderID:       string(id),
 		AppliedIndex:   n.fsm.AppliedIndex(),
 		LastIndex:      n.raft.LastIndex(),
+		FSMHealthy:     healthy,
+		FSMError:       herrStr,
 		Peers:          n.cfg.Peers,
 		Storage:        n.engine.Stats(),
 	}

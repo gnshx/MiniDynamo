@@ -42,7 +42,10 @@ func TestReplayTruncatedTailVsMidCorruption(t *testing.T) {
 	}
 	r1 := record.Record{Seq: 1, Op: record.OpPut, Key: []byte("k1"), Value: []byte("v1")}
 	r2 := record.Record{Seq: 2, Op: record.OpPut, Key: []byte("k2"), Value: []byte("value-two")}
-	if err := w.AppendBatch([]record.Record{r1, r2}); err != nil {
+	if err := w.Append(r1); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Append(r2); err != nil {
 		t.Fatal(err)
 	}
 	if err := w.Close(); err != nil {

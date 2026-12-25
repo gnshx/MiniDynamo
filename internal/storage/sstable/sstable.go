@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync/atomic"
 
 	"github.com/gnshx/MiniDynamo/internal/storage/bloom"
 	"github.com/gnshx/MiniDynamo/internal/storage/record"
@@ -44,14 +45,18 @@ type Meta struct {
 	EntryCount uint64 `json:"entry_count"`
 }
 
-// Table is an immutable, opened SSTable reader backed by a sparse index,
+// Table is an immutable, reference-counted SSTable reader backed by a sparse index,
 // per-block CRC32C checksums, and an embedded Bloom filter.
+// Concurrent readers call Retain()/Release() so compaction never closes or unlinks a file
+// while a reader is still executing ReadAt().
 type Table struct {
-	Meta   Meta
-	Path   string
-	file   *os.File
-	index  []IndexEntry
-	filter *bloom.Filter
+	Meta          Meta
+	Path          string
+	file          *os.File
+	index         []IndexEntry
+	filter        *bloom.Filter
+	refs          atomic.Int64
+	deleteOnClose atomic.Bool
 }
 
 // Write creates an SSTable atomically at path (write .tmp -> fsync -> rename -> dir fsync).
@@ -350,7 +355,33 @@ func Open(path string, id uint64, level int) (*Table, error) {
 		return nil, fmt.Errorf("%w: empty final block", record.ErrCorruptSSTable)
 	}
 	t.Meta.MaxKey = record.CloneBytes(lastRecs[len(lastRecs)-1].Key)
+	t.refs.Store(1)
 	return t, nil
+}
+
+// Retain increments the reference count for an active reader or compaction job.
+func (t *Table) Retain() {
+	t.refs.Add(1)
+}
+
+// MarkDeleteOnClose schedules the SSTable file to be unlinked once the final reference drops.
+func (t *Table) MarkDeleteOnClose() {
+	t.deleteOnClose.Store(true)
+}
+
+// Release decrements the reference count; closes (and optionally deletes) the file at zero.
+func (t *Table) Release() error {
+	if t.refs.Add(-1) != 0 {
+		return nil
+	}
+	var err error
+	if t.file != nil {
+		err = t.file.Close()
+	}
+	if t.deleteOnClose.Load() {
+		_ = os.Remove(t.Path)
+	}
+	return err
 }
 
 func (t *Table) readBlock(ie IndexEntry) ([]record.Record, error) {
@@ -439,10 +470,15 @@ func (t *Table) ReadAll() ([]record.Record, error) {
 	return all, nil
 }
 
-// Close closes the underlying file handle.
+// Close closes the underlying file handle directly (prefer Release for ref-counted ownership).
 func (t *Table) Close() error {
 	if t.file == nil {
 		return nil
 	}
-	return t.file.Close()
+	t.refs.Store(0)
+	err := t.file.Close()
+	if t.deleteOnClose.Load() {
+		_ = os.Remove(t.Path)
+	}
+	return err
 }

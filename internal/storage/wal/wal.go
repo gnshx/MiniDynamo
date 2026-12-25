@@ -13,9 +13,11 @@ import (
 )
 
 const (
-	Magic         uint32 = 0x4D44574C // "MDWL"
+	Magic         uint32 = 0x4D44574C // "MDWL" single record frame
+	BatchMagic    uint32 = 0x4D444254 // "MDBT" atomic multi-record batch envelope
 	FormatVersion uint8  = 0x01
 	HeaderSize           = 4 + 1 + 1 + 8 + 4 + 4 // 22 bytes
+	BatchHdrSize         = 4 + 1 + 4 + 4         // magic + version + count + payload_len = 13 bytes
 	CRCSize              = 4
 )
 
@@ -52,7 +54,36 @@ func EncodeRecord(rec record.Record) ([]byte, error) {
 	return buf, nil
 }
 
-// DecodeRecord decodes one binary frame from data.
+// EncodeBatch wraps 2+ records in a single CRC32C-protected MDBT envelope for crash atomicity.
+// For a 1-record batch, emits a standard MDWL frame.
+func EncodeBatch(recs []record.Record) ([]byte, error) {
+	if len(recs) == 0 {
+		return nil, nil
+	}
+	if len(recs) == 1 {
+		return EncodeRecord(recs[0])
+	}
+	var payload []byte
+	for _, rec := range recs {
+		frame, err := EncodeRecord(rec)
+		if err != nil {
+			return nil, err
+		}
+		payload = append(payload, frame...)
+	}
+	totalLen := BatchHdrSize + len(payload) + CRCSize
+	buf := make([]byte, totalLen)
+	binary.LittleEndian.PutUint32(buf[0:4], BatchMagic)
+	buf[4] = FormatVersion
+	binary.LittleEndian.PutUint32(buf[5:9], uint32(len(recs)))
+	binary.LittleEndian.PutUint32(buf[9:13], uint32(len(payload)))
+	copy(buf[BatchHdrSize:BatchHdrSize+len(payload)], payload)
+	crc := crc32.Checksum(buf[:totalLen-CRCSize], castagnoliTable)
+	binary.LittleEndian.PutUint32(buf[totalLen-CRCSize:], crc)
+	return buf, nil
+}
+
+// DecodeRecord decodes one MDWL binary frame from data.
 // Returns (record, bytesConsumed, error).
 // Returns ErrTruncated when data ends mid-frame; returns ErrCorruptWAL on any structural or CRC error.
 func DecodeRecord(data []byte, maxKeySize, maxValueSize int) (record.Record, int, error) {
@@ -100,9 +131,68 @@ func DecodeRecord(data []byte, maxKeySize, maxValueSize int) (record.Record, int
 	return record.Record{Seq: seq, Op: op, Key: key, Value: val}, totalLen, nil
 }
 
-// Replay reads all complete valid records from path.
-// It distinguishes an incomplete trailing record caused by a crash from corruption
-// inside a previously complete record. Returns ErrCorruptWAL on any non-tail corruption.
+// DecodeFrame decodes either a single MDWL record or an atomic MDBT batch envelope.
+// A truncated MDBT batch returns ErrTruncated so recovery applies all records or none.
+func DecodeFrame(data []byte, maxKeySize, maxValueSize int) ([]record.Record, int, error) {
+	if len(data) < 4 {
+		return nil, 0, ErrTruncated
+	}
+	magic := binary.LittleEndian.Uint32(data[0:4])
+	if magic == Magic {
+		r, n, err := DecodeRecord(data, maxKeySize, maxValueSize)
+		if err != nil {
+			return nil, 0, err
+		}
+		return []record.Record{r}, n, nil
+	}
+	if magic != BatchMagic {
+		return nil, 0, fmt.Errorf("%w: invalid magic 0x%x", record.ErrCorruptWAL, magic)
+	}
+	if len(data) < BatchHdrSize {
+		return nil, 0, ErrTruncated
+	}
+	ver := data[4]
+	if ver != FormatVersion {
+		return nil, 0, fmt.Errorf("%w: unsupported batch version %d", record.ErrCorruptWAL, ver)
+	}
+	count := binary.LittleEndian.Uint32(data[5:9])
+	payloadLen := binary.LittleEndian.Uint32(data[9:13])
+	if count == 0 {
+		return nil, 0, fmt.Errorf("%w: empty batch frame", record.ErrCorruptWAL)
+	}
+	totalLen := BatchHdrSize + int(payloadLen) + CRCSize
+	if totalLen < BatchHdrSize+CRCSize || uint64(totalLen) != uint64(BatchHdrSize)+uint64(payloadLen)+uint64(CRCSize) {
+		return nil, 0, fmt.Errorf("%w: batch payload overflow", record.ErrCorruptWAL)
+	}
+	if len(data) < totalLen {
+		return nil, 0, ErrTruncated
+	}
+	storedCRC := binary.LittleEndian.Uint32(data[totalLen-CRCSize : totalLen])
+	computedCRC := crc32.Checksum(data[:totalLen-CRCSize], castagnoliTable)
+	if storedCRC != computedCRC {
+		return nil, 0, fmt.Errorf("%w: batch crc mismatch stored=0x%x computed=0x%x", record.ErrCorruptWAL, storedCRC, computedCRC)
+	}
+
+	payload := data[BatchHdrSize : BatchHdrSize+int(payloadLen)]
+	recs := make([]record.Record, 0, count)
+	off := 0
+	for off < len(payload) {
+		r, n, err := DecodeRecord(payload[off:], maxKeySize, maxValueSize)
+		if err != nil {
+			return nil, 0, fmt.Errorf("%w: corrupt inner batch record: %v", record.ErrCorruptWAL, err)
+		}
+		recs = append(recs, r)
+		off += n
+	}
+	if uint32(len(recs)) != count {
+		return nil, 0, fmt.Errorf("%w: batch count mismatch got=%d header=%d", record.ErrCorruptWAL, len(recs), count)
+	}
+	return recs, totalLen, nil
+}
+
+// Replay reads all complete valid records/batches from path.
+// Incomplete trailing frames (single record OR partial MDBT batch) are dropped atomically.
+// Any corruption inside a complete frame returns ErrCorruptWAL loudly.
 func Replay(path string, maxKeySize, maxValueSize int) ([]record.Record, int64, bool, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -114,15 +204,14 @@ func Replay(path string, maxKeySize, maxValueSize int) ([]record.Record, int64, 
 	var records []record.Record
 	offset := 0
 	for offset < len(data) {
-		rec, n, err := DecodeRecord(data[offset:], maxKeySize, maxValueSize)
+		frameRecs, n, err := DecodeFrame(data[offset:], maxKeySize, maxValueSize)
 		if err != nil {
 			if errors.Is(err, ErrTruncated) {
-				// Trailing incomplete frame with no subsequent complete record.
 				return records, int64(offset), true, nil
 			}
 			return nil, int64(offset), false, fmt.Errorf("%w at offset %d: %v", record.ErrCorruptWAL, offset, err)
 		}
-		records = append(records, rec)
+		records = append(records, frameRecs...)
 		offset += n
 	}
 	return records, int64(offset), false, nil
@@ -166,9 +255,7 @@ func Open(path string, syncOnWrite bool, maxKeySize, maxValueSize int) (*WAL, er
 }
 
 // Path returns the WAL file path.
-func (w *WAL) Path() string {
-	return w.path
-}
+func (w *WAL) Path() string { return w.path }
 
 // Size returns the current byte size of the WAL file.
 func (w *WAL) Size() int64 {
@@ -182,12 +269,11 @@ func (w *WAL) Append(rec record.Record) error {
 	return w.AppendBatch([]record.Record{rec})
 }
 
-// AppendBatch writes multiple records atomically in a single Write call and optionally fsyncs.
+// AppendBatch writes 1 record (MDWL) or 2+ records (atomic MDBT envelope) in one Write call.
 func (w *WAL) AppendBatch(recs []record.Record) error {
 	if len(recs) == 0 {
 		return nil
 	}
-	var combined []byte
 	for _, rec := range recs {
 		if len(rec.Key) == 0 {
 			return record.ErrKeyEmpty
@@ -198,11 +284,10 @@ func (w *WAL) AppendBatch(recs []record.Record) error {
 		if w.maxValueSize > 0 && len(rec.Value) > w.maxValueSize {
 			return record.ErrValueTooLarge
 		}
-		frame, err := EncodeRecord(rec)
-		if err != nil {
-			return err
-		}
-		combined = append(combined, frame...)
+	}
+	combined, err := EncodeBatch(recs)
+	if err != nil {
+		return err
 	}
 
 	w.mu.Lock()
@@ -236,7 +321,7 @@ func (w *WAL) Sync() error {
 	return w.file.Sync()
 }
 
-// Truncate resizes the WAL file to offset and seeks to offset.
+// Truncate resizes the WAL file to offset, fsyncs, and seeks to offset.
 func (w *WAL) Truncate(offset int64) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()

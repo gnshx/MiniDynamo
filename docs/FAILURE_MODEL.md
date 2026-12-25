@@ -5,7 +5,10 @@
 | Failure Scenario | Expected Behavior |
 |---|---|
 | Process crash (`SIGKILL`) after acknowledged `sync` write | WAL replay restores the mutation deterministically |
-| Crash mid-WAL-append (partial trailing record) | Tail truncation safely drops the incomplete trailing record; prior complete records recover |
+| Crash mid-WAL-append (partial trailing record or partial multi-record batch) | Tail truncation safely drops the incomplete trailing `MDWL` record or entire incomplete `MDBT` batch envelope; prior complete entries recover |
+| Snapshot restore interrupted mid-way | New SSTable is staged first, `MANIFEST.json` is atomically swapped with `LastFlushedSeq >= max(oldSeq, snapSeq)`, `wal.log` is atomically replaced + dir-fsync'd, and old SSTables are retired only afterward via reference counting |
+| Concurrent read during compaction | `*sstable.Table` uses atomic `Retain()`/`Release()` ref-counting with `MarkDeleteOnClose()`, keeping file descriptors valid until in-flight readers complete |
+| Raft FSM storage write or `applied_index.bin` fsync fails | Replica marks `FSM` sticky-unhealthy (`minidynamo_fsm_healthy=0`), `/readyz` returns `HTTP 503`, `appliedIndex` does not advance past the failed index, and subsequent committed entries are rejected loudly |
 | Bit rot / corruption in a complete WAL record | Explicit `ErrCorruptWAL`; engine refuses to open silently |
 | Bit rot / corruption in an SSTable block or footer | Explicit `ErrCorruptSSTable` returned on read/open |
 | Crash during MemTable flush before manifest rename | Orphan `.sst` file is unreferenced and ignored/cleaned on recovery; data remains in WAL |

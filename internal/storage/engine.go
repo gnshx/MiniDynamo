@@ -343,7 +343,15 @@ func (e *Engine) Get(key []byte) ([]byte, uint64, error) {
 	copy(imms, e.imms)
 	tables := make([]*sstable.Table, len(e.tables))
 	copy(tables, e.tables)
+	for _, tbl := range tables {
+		tbl.Retain()
+	}
 	e.stateMu.RUnlock()
+	defer func() {
+		for _, tbl := range tables {
+			_ = tbl.Release()
+		}
+	}()
 
 	if entry, ok := active.Get(key); ok {
 		if entry.Op == OpDelete {
@@ -477,14 +485,27 @@ func (e *Engine) compactLocked() error {
 	}
 	oldTables := make([]*sstable.Table, len(e.tables))
 	copy(oldTables, e.tables)
+	for _, old := range oldTables {
+		old.Retain()
+	}
 	nextID := e.manifest.NextTableID
 	e.stateMu.RUnlock()
+
+	released := 0
+	releaseRemaining := func() {
+		for ; released < len(oldTables); released++ {
+			_ = oldTables[released].Release()
+		}
+	}
 
 	runs := make([][]record.Record, 0, len(oldTables))
 	maxLevel := 0
 	for _, tbl := range oldTables {
 		recs, err := tbl.ReadAll()
+		_ = tbl.Release()
+		released++
 		if err != nil {
+			releaseRemaining()
 			return err
 		}
 		runs = append(runs, recs)
@@ -531,10 +552,11 @@ func (e *Engine) compactLocked() error {
 	e.compactionCount++
 	e.stateMu.Unlock()
 
-	// Remove obsolete SSTables strictly AFTER atomic manifest update.
+	// Retire obsolete SSTables strictly AFTER atomic manifest update.
+	// MarkDeleteOnClose + Release ensures any in-flight reader finishes safely before close/unlink.
 	for _, old := range oldTables {
-		_ = old.Close()
-		_ = os.Remove(old.Path)
+		old.MarkDeleteOnClose()
+		_ = old.Release()
 	}
 	return nil
 }
@@ -590,6 +612,10 @@ func (e *Engine) reclaimWAL() error {
 	if err := os.Rename(tmpPath, walPath); err != nil {
 		return err
 	}
+	if d, err := os.Open(e.cfg.Dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
 	newWAL, err := wal.Open(walPath, e.cfg.Durability == DurabilitySync, e.cfg.MaxKeySize, e.cfg.MaxValueSize)
 	if err != nil {
 		return err
@@ -608,7 +634,15 @@ func (e *Engine) Snapshot() ([]Record, error) {
 	copy(imms, e.imms)
 	tables := make([]*sstable.Table, len(e.tables))
 	copy(tables, e.tables)
+	for _, tbl := range tables {
+		tbl.Retain()
+	}
 	e.stateMu.RUnlock()
+	defer func() {
+		for _, tbl := range tables {
+			_ = tbl.Release()
+		}
+	}()
 
 	var runs [][]record.Record
 	runs = append(runs, active.SortedEntries())
@@ -625,49 +659,152 @@ func (e *Engine) Snapshot() ([]Record, error) {
 	return compaction.MergeKWay(runs, true), nil
 }
 
-// Restore replaces the engine's live state with the provided snapshot records.
+// Restore replaces the engine's live state crash-safely:
+//  1. Stage live snapshot records into a new SSTable (if non-empty) leaving old SSTables untouched.
+//  2. Publish new MANIFEST.json atomically (with LastFlushedSeq >= max(oldSeq, snapSeq)) so any
+//     pre-restore WAL records are ignored if a crash occurs before WAL replacement completes.
+//  3. Atomically replace wal.log with an empty file (tmp -> fsync -> rename -> dir fsync).
+//  4. Only after publication, retire old SSTables via MarkDeleteOnClose() + Release().
 func (e *Engine) Restore(records []Record) error {
 	e.flushMu.Lock()
 	e.writeMu.Lock()
 	defer e.writeMu.Unlock()
 	defer e.flushMu.Unlock()
 
-	e.stateMu.Lock()
-	oldTables := e.tables
-	e.tables = nil
-	e.imms = nil
-	e.mem = memtable.New()
-	var maxSeq uint64
+	live := make([]record.Record, 0, len(records))
+	var snapMaxSeq uint64
 	for _, r := range records {
 		if r.Op == OpPut {
-			e.mem.Apply(r)
+			live = append(live, record.Record{
+				Seq:   r.Seq,
+				Op:    OpPut,
+				Key:   record.CloneBytes(r.Key),
+				Value: record.CloneBytes(r.Value),
+			})
 		}
-		if r.Seq > maxSeq {
-			maxSeq = r.Seq
+		if r.Seq > snapMaxSeq {
+			snapMaxSeq = r.Seq
 		}
 	}
-	e.seq = maxSeq
-	e.manifest = &manifest.Manifest{Version: 1, NextTableID: e.manifest.NextTableID, LastFlushedSeq: 0}
+	sort.Slice(live, func(i, j int) bool {
+		if string(live[i].Key) != string(live[j].Key) {
+			return string(live[i].Key) < string(live[j].Key)
+		}
+		return live[i].Seq > live[j].Seq
+	})
+	live = compaction.MergeKWay([][]record.Record{live}, true)
+
+	e.stateMu.RLock()
+	nextID := e.manifest.NextTableID
+	oldMaxSeq := e.seq
+	if e.manifest.LastFlushedSeq > oldMaxSeq {
+		oldMaxSeq = e.manifest.LastFlushedSeq
+	}
+	e.stateMu.RUnlock()
+
+	newSeq := snapMaxSeq
+	if oldMaxSeq > newSeq {
+		newSeq = oldMaxSeq
+	}
+
+	var newTables []*sstable.Table
+	newMF := &manifest.Manifest{
+		Version:        1,
+		NextTableID:    nextID,
+		LastFlushedSeq: newSeq,
+	}
+
+	if e.cfg.Durability == DurabilityNone {
+		e.stateMu.Lock()
+		oldTables := e.tables
+		e.tables = nil
+		e.imms = nil
+		e.mem = memtable.New()
+		for _, r := range live {
+			e.mem.Apply(r)
+		}
+		e.seq = newSeq
+		e.manifest = newMF
+		e.stateMu.Unlock()
+		for _, old := range oldTables {
+			old.MarkDeleteOnClose()
+			_ = old.Release()
+		}
+		return nil
+	}
+
+	// Step 1: Stage new SSTable before touching old SSTables or manifest.
+	if len(live) > 0 {
+		newPath := tablePath(e.cfg.Dir, nextID)
+		meta, err := sstable.Write(nextID, 0, newPath, live, e.cfg.BlockSize, e.cfg.BloomFPR)
+		if err != nil {
+			return err
+		}
+		tbl, err := sstable.Open(newPath, nextID, 0)
+		if err != nil {
+			_ = os.Remove(newPath)
+			return err
+		}
+		newMF.NextTableID = nextID + 1
+		newMF.Tables = []sstable.Meta{meta}
+		newTables = []*sstable.Table{tbl}
+	}
+
+	// Step 2: Atomically publish MANIFEST.json while old SSTables remain intact.
+	if err := newMF.Save(e.cfg.Dir); err != nil {
+		for _, nt := range newTables {
+			nt.MarkDeleteOnClose()
+			_ = nt.Release()
+		}
+		return err
+	}
+
+	// Step 3: Atomically swap wal.log to an empty file and fsync directory.
+	walPath := filepath.Join(e.cfg.Dir, "wal.log")
+	walTmp := walPath + ".tmp"
+	emptyWAL, err := wal.Open(walTmp, true, e.cfg.MaxKeySize, e.cfg.MaxValueSize)
+	if err != nil {
+		return err
+	}
+	if err := emptyWAL.Sync(); err != nil {
+		_ = emptyWAL.Close()
+		_ = os.Remove(walTmp)
+		return err
+	}
+	if err := emptyWAL.Close(); err != nil {
+		_ = os.Remove(walTmp)
+		return err
+	}
+	if e.walFile != nil {
+		_ = e.walFile.Close()
+	}
+	if err := os.Rename(walTmp, walPath); err != nil {
+		_ = os.Remove(walTmp)
+		return err
+	}
+	if d, err := os.Open(e.cfg.Dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	newWAL, err := wal.Open(walPath, e.cfg.Durability == DurabilitySync, e.cfg.MaxKeySize, e.cfg.MaxValueSize)
+	if err != nil {
+		return err
+	}
+
+	// Step 4: Swap live engine pointers, then retire old SSTables safely via ref-counting.
+	e.stateMu.Lock()
+	oldTables := e.tables
+	e.tables = newTables
+	e.imms = nil
+	e.mem = memtable.New()
+	e.walFile = newWAL
+	e.seq = newSeq
+	e.manifest = newMF
 	e.stateMu.Unlock()
 
 	for _, old := range oldTables {
-		_ = old.Close()
-		_ = os.Remove(old.Path)
-	}
-	if e.cfg.Durability != DurabilityNone {
-		if err := e.manifest.Save(e.cfg.Dir); err != nil {
-			return err
-		}
-		if e.walFile != nil {
-			if err := e.walFile.Truncate(0); err != nil {
-				return err
-			}
-			if len(records) > 0 {
-				if err := e.walFile.AppendBatch(records); err != nil {
-					return err
-				}
-			}
-		}
+		old.MarkDeleteOnClose()
+		_ = old.Release()
 	}
 	return nil
 }
@@ -719,7 +856,7 @@ func (e *Engine) Close() error {
 
 	var firstErr error
 	for _, tbl := range tables {
-		if err := tbl.Close(); err != nil && firstErr == nil {
+		if err := tbl.Release(); err != nil && firstErr == nil {
 			firstErr = err
 		}
 	}

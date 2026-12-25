@@ -61,11 +61,15 @@ func (s *Server) handleHealthz(w http.ResponseWriter, _ *http.Request) {
 
 func (s *Server) handleReadyz(w http.ResponseWriter, _ *http.Request) {
 	st := s.node.Status()
+	if !st.FSMHealthy {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "state": st.State, "fsm_error": st.FSMError})
+		return
+	}
 	if st.LeaderID == "" {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{"ready": false, "state": st.State})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ready": true, "state": st.State, "leader_id": st.LeaderID})
+	writeJSON(w, http.StatusOK, map[string]any{"ready": true, "state": st.State, "leader_id": st.LeaderID, "fsm_healthy": true})
 }
 
 func (s *Server) handleStatus(w http.ResponseWriter, _ *http.Request) {
@@ -78,9 +82,14 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 	if st.State == "Leader" {
 		isLeader = 1
 	}
+	fsmHealthy := 0
+	if st.FSMHealthy {
+		fsmHealthy = 1
+	}
 	w.Header().Set("Content-Type", "text/plain; version=0.0.4")
 	_, _ = fmt.Fprintf(w,
 		"minidynamo_is_leader{node=%q} %d\n"+
+			"minidynamo_fsm_healthy{node=%q} %d\n"+
 			"minidynamo_raft_applied_index{node=%q} %d\n"+
 			"minidynamo_raft_last_index{node=%q} %d\n"+
 			"minidynamo_storage_wal_bytes{node=%q} %d\n"+
@@ -93,6 +102,7 @@ func (s *Server) handleMetrics(w http.ResponseWriter, _ *http.Request) {
 			"minidynamo_http_deletes_total{node=%q} %d\n"+
 			"minidynamo_http_errors_total{node=%q} %d\n",
 		st.NodeID, isLeader,
+		st.NodeID, fsmHealthy,
 		st.NodeID, st.AppliedIndex,
 		st.NodeID, st.LastIndex,
 		st.NodeID, st.Storage.WALBytes,

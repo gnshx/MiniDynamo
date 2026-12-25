@@ -5,7 +5,7 @@
 | Mode | Behavior | Guarantee on `PUT`/`DELETE` OK |
 |---|---|---|
 | `sync` (default) | WAL append + `fsync()` before acknowledging | Survives process crash (`SIGKILL`) and OS crash (assuming honest storage) |
-| `async` | WAL append into OS page cache; periodic background `fsync()` | Survives process crash if kernel flushes; recent writes may be lost on sudden power loss |
+| `async` | WAL append into OS page cache (no periodic background `fsync()` ticker in v1.0.x); synced only on flush/close | Survives process crash if kernel flushes; recent writes may be lost on sudden power loss |
 | `none` | In-memory MemTable only (no WAL) | Upper-bound performance reference only; **no durability** |
 
 Disk-write or `fsync()` errors are **always propagated** to the caller; a failed WAL write is never applied to the MemTable or acknowledged.
@@ -30,4 +30,4 @@ Without a client-supplied idempotency token, retried `PUT` or `DELETE` requests 
 
 ## 5. Batch Atomicity
 
-`POST /v1/batch` executes inside a single Raft log entry in cluster mode (all-or-nothing commit across quorum) and appends a batch sequence to the WAL before updating the MemTable in single-node mode.
+`POST /v1/batch` executes inside a single Raft log entry in cluster mode (all-or-nothing commit across quorum). In the storage WAL, multi-record batches (`len(ops) > 1`) are framed inside a single CRC32C-protected **`MDBT`** envelope (`BatchMagic=0x4D444254`), so a crash at any byte boundary inside the batch recovers either the **entire batch or none** of it (verified byte-by-byte in `TestBatchAtomicityAtEveryByteBoundary`).

@@ -33,7 +33,7 @@ Custom LSM-Tree Storage Engine (from scratch)
 - [x] **Phase 0 — Design & CI:** HLD, LLD, consistency, failure model, ADRs, repo & CI scaffold
 - [x] **Phase 1 — Storage Core:** Concurrent KV engine, binary WAL, CRC32C, replay & reference-map tests
 - [x] **Phase 2 — LSM Storage:** SSTables, sparse indexes, Bloom filters, manifest, flushing & compaction
-- [ ] **Phase 3 — Replication:** Three-node Raft group, FSM, snapshots, leader redirection, HTTP API
+- [x] **Phase 3 — Replication:** Three-node Raft group, FSM, snapshots, leader redirection, HTTP API
 - [ ] **Phase 4 — Reliability & Benchmarks:** Crash/partition tests, race detector, fuzzing, real benchmarks
 - [ ] **Phase 5 — Release:** CLI, Docker Compose, Prometheus/Grafana, technical report & `v1.0.0`
 

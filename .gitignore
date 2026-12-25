@@ -1,0 +1,22 @@
+# Binaries
+/bin/
+/minidynamo
+/dynamocli
+/dynamobench
+/benchmark
+*.exe
+*.test
+*.out
+coverage.out
+
+# Local data / logs
+/data/
+*.wal
+*.sst
+*.log
+MANIFEST*
+.DS_Store
+
+# IDE
+.vscode/
+.idea/

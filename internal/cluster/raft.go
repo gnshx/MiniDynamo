@@ -246,6 +246,9 @@ func (n *Node) WaitForLeader(timeout time.Duration) (raft.ServerID, error) {
 }
 
 func (n *Node) apply(cmd Command) (ApplyResult, error) {
+	if err := ValidateCommand(cmd); err != nil {
+		return ApplyResult{}, err
+	}
 	if n.raft.State() != raft.Leader {
 		return ApplyResult{}, ErrNotLeader
 	}

@@ -94,4 +94,19 @@ func TestHTTPAPIAndMetrics(t *testing.T) {
 	if !strings.Contains(buf.String(), "minidynamo_is_leader") {
 		t.Fatalf("missing prometheus metric in:\n%s", buf.String())
 	}
+
+	// Invalid batch with empty key MUST return HTTP 400 and leave cluster healthy.
+	badResp, err := http.Post(ts.URL+"/v1/batch", "application/json", bytes.NewBufferString(`{"ops":[{"op":"put","key":"","value":"test"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	badResp.Body.Close()
+	if badResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected HTTP 400 for invalid batch, got %d", badResp.StatusCode)
+	}
+	readyResp, err := http.Get(ts.URL + "/readyz")
+	if err != nil || readyResp.StatusCode != http.StatusOK {
+		t.Fatalf("expected node still ready after invalid batch: %v %v", readyResp, err)
+	}
+	readyResp.Body.Close()
 }

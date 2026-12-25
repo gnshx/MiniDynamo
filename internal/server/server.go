@@ -146,6 +146,10 @@ func (s *Server) handleKV(w http.ResponseWriter, r *http.Request) {
 		}
 		if err != nil {
 			s.errsTotal.Add(1)
+			if errors.Is(err, cluster.ErrInvalidInput) {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
@@ -239,6 +243,10 @@ func (s *Server) handleBatch(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		s.errsTotal.Add(1)
+		if errors.Is(err, cluster.ErrInvalidInput) {
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		return
 	}

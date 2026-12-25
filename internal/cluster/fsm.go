@@ -24,6 +24,10 @@ const (
 	CmdGet    CommandType = "get"
 )
 
+// ErrInvalidInput marks deterministic client-input validation errors that must
+// never enter Raft or poison a replica's health state.
+var ErrInvalidInput = errors.New("invalid input")
+
 // BatchItem represents one mutation inside a replicated CmdBatch.
 type BatchItem struct {
 	Op    string `json:"op"` // "put" | "delete"
@@ -37,6 +41,64 @@ type Command struct {
 	Key   string      `json:"key,omitempty"`
 	Value string      `json:"value,omitempty"`
 	Ops   []BatchItem `json:"ops,omitempty"`
+}
+
+// ValidateCommand checks keys, values, batch operations, and size bounds deterministically.
+func ValidateCommand(cmd Command) error {
+	switch cmd.Type {
+	case CmdPut:
+		if len(cmd.Key) == 0 {
+			return fmt.Errorf("%w: %v", ErrInvalidInput, storage.ErrKeyEmpty)
+		}
+		if len(cmd.Key) > storage.DefaultMaxKeySize {
+			return fmt.Errorf("%w: %v", ErrInvalidInput, storage.ErrKeyTooLarge)
+		}
+		if len(cmd.Value) > storage.DefaultMaxValueSize {
+			return fmt.Errorf("%w: %v", ErrInvalidInput, storage.ErrValueTooLarge)
+		}
+		return nil
+	case CmdDelete, CmdGet:
+		if len(cmd.Key) == 0 {
+			return fmt.Errorf("%w: %v", ErrInvalidInput, storage.ErrKeyEmpty)
+		}
+		if len(cmd.Key) > storage.DefaultMaxKeySize {
+			return fmt.Errorf("%w: %v", ErrInvalidInput, storage.ErrKeyTooLarge)
+		}
+		return nil
+	case CmdBatch:
+		if len(cmd.Ops) == 0 {
+			return fmt.Errorf("%w: batch ops cannot be empty", ErrInvalidInput)
+		}
+		for i, it := range cmd.Ops {
+			if len(it.Key) == 0 {
+				return fmt.Errorf("%w: ops[%d]: %v", ErrInvalidInput, i, storage.ErrKeyEmpty)
+			}
+			if len(it.Key) > storage.DefaultMaxKeySize {
+				return fmt.Errorf("%w: ops[%d]: %v", ErrInvalidInput, i, storage.ErrKeyTooLarge)
+			}
+			switch it.Op {
+			case "put":
+				if len(it.Value) > storage.DefaultMaxValueSize {
+					return fmt.Errorf("%w: ops[%d]: %v", ErrInvalidInput, i, storage.ErrValueTooLarge)
+				}
+			case "delete":
+				// valid
+			default:
+				return fmt.Errorf("%w: ops[%d]: invalid batch op %q", ErrInvalidInput, i, it.Op)
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("%w: unknown command type %q", ErrInvalidInput, cmd.Type)
+	}
+}
+
+func isDeterministicValidationErr(err error) bool {
+	return errors.Is(err, ErrInvalidInput) ||
+		errors.Is(err, storage.ErrKeyEmpty) ||
+		errors.Is(err, storage.ErrKeyTooLarge) ||
+		errors.Is(err, storage.ErrValueTooLarge) ||
+		errors.Is(err, storage.ErrInvalidOp)
 }
 
 // ApplyResult is returned from FSM.Apply back to the leader caller.
@@ -54,10 +116,9 @@ type snapshotPayload struct {
 }
 
 // FSM bridges HashiCorp Raft committed log entries into MiniDynamo's custom LSM-tree Engine.
-// Tracks AppliedIndex durably (fsync temp -> rename -> dir fsync) so replayed log entries
-// are idempotent. If applying a committed mutation or persisting applied_index fails,
-// the FSM marks itself permanently unhealthy so this replica stops serving as healthy
-// and cannot silently advance past a missing mutation.
+// Deterministic validation errors are rejected cleanly WITHOUT marking the replica unhealthy,
+// preventing poison-pill log entries from poisoning all replicas. Genuine storage/persistence
+// failures mark the FSM permanently unhealthy so the replica cannot silently diverge.
 type FSM struct {
 	mu           sync.Mutex
 	engine       *storage.Engine
@@ -92,7 +153,7 @@ func (f *FSM) AppliedIndex() uint64 {
 	return f.appliedIndex
 }
 
-// Healthy returns (true, nil) unless a committed mutation or metadata fsync failed.
+// Healthy returns (true, nil) unless a genuine storage or metadata persistence error occurred.
 func (f *FSM) Healthy() (bool, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -146,7 +207,10 @@ func (f *FSM) persistAppliedIndexLocked(idx uint64) error {
 func (f *FSM) Apply(log *raft.Log) any {
 	var cmd Command
 	if err := json.Unmarshal(log.Data, &cmd); err != nil {
-		return ApplyResult{Err: fmt.Errorf("decode raft command: %w", err)}
+		return ApplyResult{Err: fmt.Errorf("%w: decode raft command: %v", ErrInvalidInput, err)}
+	}
+	if err := ValidateCommand(cmd); err != nil {
+		return ApplyResult{Err: err}
 	}
 
 	f.mu.Lock()
@@ -188,14 +252,15 @@ func (f *FSM) Apply(log *raft.Log) any {
 			case "delete":
 				ops = append(ops, storage.BatchOp{Op: storage.OpDelete, Key: []byte(it.Key)})
 			default:
-				return ApplyResult{Err: fmt.Errorf("invalid batch op: %q", it.Op)}
+				return ApplyResult{Err: fmt.Errorf("%w: invalid batch op %q", ErrInvalidInput, it.Op)}
 			}
 		}
 		seq, err = f.engine.Batch(ops)
-	default:
-		return ApplyResult{Err: fmt.Errorf("unknown command type: %q", cmd.Type)}
 	}
 	if err != nil {
+		if isDeterministicValidationErr(err) {
+			return ApplyResult{Err: fmt.Errorf("%w: %v", ErrInvalidInput, err)}
+		}
 		f.markUnhealthyLocked(fmt.Errorf("storage apply failed at raft index %d: %w", log.Index, err))
 		return ApplyResult{Err: f.unhealthyErr}
 	}

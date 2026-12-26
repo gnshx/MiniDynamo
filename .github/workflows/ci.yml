@@ -21,3 +21,5 @@ jobs:
         run: go test -race -coverprofile=coverage.out ./...
       - name: Coverage summary
         run: go tool cover -func=coverage.out
+      - name: Exercise the CLI against a temporary node
+        run: bash scripts/demo.sh

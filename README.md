@@ -4,6 +4,28 @@ A crash-recoverable, three-node replicated key-value database written in Go with
 
 [![CI](https://github.com/gnshx/MiniDynamo/actions/workflows/ci.yml/badge.svg)](https://github.com/gnshx/MiniDynamo/actions/workflows/ci.yml)
 
+**What happens when the leader dies after acknowledging a write?** Two surviving replicas can elect a leader and serve the committed value. The [cluster tests](internal/cluster) exercise failover, loss of quorum, follower catch-up and invalid commands.
+
+[Design](docs/HLD.md) · [Storage internals](docs/LLD.md) · [Consistency](docs/CONSISTENCY.md) · [Failure model](docs/FAILURE_MODEL.md) · [Decisions](docs/adr/)
+
+## Try it locally
+
+With Go 1.22+, Bash and curl, run `bash scripts/demo.sh`. It starts a temporary single-node cluster, writes a key, compares strong and stale reads, deletes the key and prints metrics. The script removes its temporary data on exit.
+
+For three persistent replicas, run these commands from the repository root with Docker Compose. Wait for a leader before sending requests.
+
+```bash
+docker compose -f deployments/docker-compose.yml up -d --build
+curl -fsS http://127.0.0.1:8081/readyz
+go run ./cmd/dynamocli -addr http://127.0.0.1:8082 put demo quorum
+go run ./cmd/dynamocli -addr http://127.0.0.1:8083 get demo
+go run ./cmd/dynamocli -addr http://127.0.0.1:8081 -stale get demo
+```
+
+The strong read should return `"value":"quorum"` and `"stale":false`. A local read can lag. Check the leader ID at `/readyz`. To test failover, stop that service with `docker compose -f deployments/docker-compose.yml stop node-1` (substitute the elected node), then repeat the strong read against a survivor after election. Restart the stopped node with `start`.
+
+[Prometheus](http://127.0.0.1:9090) scrapes all three nodes. Import the [dashboard](deployments/grafana/minidynamo-dashboard.json) into Grafana with Prometheus as its default data source. Run `docker compose -f deployments/docker-compose.yml down` to stop the stack and retain volumes.
+
 ## Architecture
 
 ```text
@@ -13,10 +35,10 @@ Client (HTTP REST / dynamocli)
 HTTP Server (307 leader redirect, bounds, timeouts, Prometheus /metrics)
    │
    ▼
-Cluster Layer (HashiCorp Raft: Leader Election, Replicated Log, Snapshots)
+Cluster Layer (HashiCorp Raft + BoltDB log store: Leader Election, Replicated Log, Snapshots)
    │  (only committed entries reach FSM.Apply)
    ▼
-Custom LSM-Tree Storage Engine (built from scratch, zero embedded DB deps)
+Custom LSM-Tree Storage Engine (Go)
    ├── Binary WAL (CRC32C, sync/async/none durability, truncated-tail recovery)
    ├── Active MemTable + Immutable MemTable Queue (sequence numbers, tombstones)
    ├── SSTables (sorted blocks, sparse index, block CRC32C, Bloom filter, 64B footer)
@@ -37,33 +59,19 @@ Full report & raw JSON: [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | [benchmarks/r
 | `lsm_sync` | `all_reads` | 97,103 | 7 | 13 | 30 |
 | `raft_3node_sync` (3-node quorum) | `random_50_50` | 149 | 5,653 | 9,880 | 14,256 |
 
-## Quick Start
+## Verify the implementation
 
 ```bash
-# Run full test suite with race detector
-go test -race ./...
-
-# Reproduce benchmarks
-go run ./cmd/benchmark -ops 500 -raft-ops 200 -output benchmarks/results.json
-
-# Launch 3-node Raft cluster + Prometheus via Docker Compose
-docker compose -f deployments/docker-compose.yml up --build
-
-# Interact via CLI (follows 307 leader redirects automatically)
-go run ./cmd/dynamocli -addr http://127.0.0.1:8081 put user-101 Ganesh
-go run ./cmd/dynamocli -addr http://127.0.0.1:8082 get user-101
-go run ./cmd/dynamocli -addr http://127.0.0.1:8083 -stale get user-101
-go run ./cmd/dynamocli -addr http://127.0.0.1:8081 status
+make fmt vet race
+mkdir -p artifacts
+go run ./cmd/benchmark -ops 500 -raft-ops 200 -output artifacts/results.json
 ```
 
-## Development Phases
+The table reports separate workloads. Strong reads pay for a replicated log entry, so the local LSM read rate does not predict cluster throughput. The short samples are useful for comparing configurations on the same host. Rerun with more operations before sizing a deployment.
 
-- [x] **Phase 0 — Design & CI:** HLD, LLD, consistency, failure model, ADRs, Makefile, GitHub Actions CI
-- [x] **Phase 1 — Storage Core:** Concurrent KV engine, CRC32C binary WAL, MemTable, replay & fuzz tests
-- [x] **Phase 2 — LSM Storage:** Bloom filters, checksummed SSTables, atomic manifest, k-way compaction, WAL reclamation
-- [x] **Phase 3 — Replication:** Three-node HashiCorp Raft, FSM with idempotent replay, snapshots, HTTP REST API
-- [x] **Phase 4 — Reliability & Benchmarks:** Minority-quorum safety test, race detector, measured 5-config benchmark
-- [x] **Phase 5 — Release:** `minidynamo` / `dynamocli` / `benchmark` binaries, Docker Compose + Prometheus, `v1.0.0`
+## Operating boundaries
 
-## Documentation
-- [docs/HLD.md](docs/HLD.md) | [docs/LLD.md](docs/LLD.md) | [docs/CONSISTENCY.md](docs/CONSISTENCY.md) | [docs/FAILURE_MODEL.md](docs/FAILURE_MODEL.md) | [docs/BENCHMARKS.md](docs/BENCHMARKS.md) | [docs/adr/](docs/adr/)
+- One Raft group tolerates one unavailable voter. Losing quorum stalls writes and strong reads.
+- A timeout can leave the client uncertain about commit status. There is no durable request deduplication.
+- Sync durability depends on the filesystem and device honoring flushes. Async mode can lose recent writes after power loss.
+- The Compose ports bind to loopback. Keep the HTTP and Raft listeners on a trusted network. The demo provides no client authentication or transport encryption.
